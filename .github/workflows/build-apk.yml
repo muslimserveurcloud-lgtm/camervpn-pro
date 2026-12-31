@@ -1,0 +1,270 @@
+name: Build CAMER VPN APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Mode de compilation'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      apk_type:
+        description: 'Type APK'
+        required: true
+        default: 'v7a_v8a'
+        type: choice
+        options:
+          - v7a_v8a
+          - universal
+          - split
+          - light_v7a
+          - light
+      publish_release:
+        description: 'Publier dans GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    env:
+      BUILD_NUMBER: ${{ github.run_number }}
+      APP_NAME: "CAMER VPN"
+      LIBV2RAY_VERSION: "v26.12.22"
+      HEV_VERSION: "2.21.0"
+      NDK_VERSION: "28.2.13676358"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      # ---------- Dossier android/ : généré puis remplacé par android-src/ ----------
+      - name: Generate Android platform
+        run: |
+          if [ ! -f android/app/build.gradle.kts ]; then
+            flutter create --platforms=android --org com.camervpn --project-name camer_vpn .
+            rm -rf android/app/src/main/kotlin/com/camervpn/camer_vpn test
+          fi
+          cp -r android-src/. android/
+          sed -i 's/-Xmx8G/-Xmx4G/' android/gradle.properties || true
+
+      # ---------- Icône CAMER VPN depuis assets/icon.svg ----------
+      - name: Generate launcher icons
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin
+          for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+            name=${d%%:*}; size=${d##*:}
+            mkdir -p android/app/src/main/res/mipmap-$name
+            rsvg-convert -w $size -h $size assets/icon.svg -o android/app/src/main/res/mipmap-$name/ic_launcher.png
+          done
+
+      # ---------- Moteur Xray : libv2ray.aar (AndroidLibXrayLite) ----------
+      - name: Download libv2ray.aar
+        run: |
+          mkdir -p android/app/libs
+          curl -fsSL -o android/app/libs/libv2ray.aar \
+            "https://github.com/2dust/AndroidLibXrayLite/releases/download/${LIBV2RAY_VERSION}/libv2ray.aar"
+          ls -lh android/app/libs/
+
+      # ---------- Tunnel TUN : hev-socks5-tunnel compilé avec le NDK ----------
+      - name: Build hev-socks5-tunnel
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;${NDK_VERSION}" > /dev/null
+          git clone -q --depth 1 --branch "${HEV_VERSION}" --recurse-submodules --shallow-submodules \
+            https://github.com/heiher/hev-socks5-tunnel /tmp/hev
+          cd /tmp/hev
+          "$ANDROID_HOME/ndk/${NDK_VERSION}/ndk-build" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=./Android.mk \
+            NDK_APPLICATION_MK=./Application.mk "APP_CFLAGS=-O3 -DPKGNAME=com/camervpn/com/vpn" -j"$(nproc)"
+          for a in armeabi-v7a arm64-v8a x86 x86_64; do
+            mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$a"
+            cp "libs/$a/libhev-socks5-tunnel.so" "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$a/"
+          done
+
+      # ---------- SlowDNS : client DNSTT compilé en Go ----------
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+
+      - name: Build dnstt-client (SlowDNS)
+        run: |
+          git clone -q https://www.bamsoftware.com/git/dnstt.git /tmp/dnstt
+          cd /tmp/dnstt/dnstt-client
+          build() {
+            mkdir -p "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$1"
+            CGO_ENABLED=0 GOOS=linux GOARCH=$2 GOARM=$3 go build -trimpath -ldflags "-s -w" \
+              -o "$GITHUB_WORKSPACE/android/app/src/main/jniLibs/$1/libdnstt.so" .
+          }
+          build armeabi-v7a arm 7
+          build arm64-v8a arm64 ""
+          build x86 386 ""
+          build x86_64 amd64 ""
+          ls -lh "$GITHUB_WORKSPACE"/android/app/src/main/jniLibs/*/libdnstt.so
+
+      - name: Decode signing keystore (release only)
+        if: ${{ inputs.build_mode == 'release' || startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 absent : APK signe avec la cle de test (debug)."
+            exit 0
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > android/app/upload-keystore.jks
+          cat <<PROPS > android/key.properties
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=upload-keystore.jks
+          PROPS
+
+      - name: Check Supabase public config secrets
+        env:
+          SUPABASE_URL: ${{ secrets.CAMER_SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.CAMER_SUPABASE_PUBLISHABLE_KEY }}
+          ED25519_PUB: ${{ secrets.CAMER_KMR3_PUBLIC_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "::warning::Secrets CAMER_SUPABASE_URL / CAMER_SUPABASE_PUBLISHABLE_KEY non définis."
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build APK (release with obfuscation)
+        if: ${{ inputs.build_mode != 'debug' }}
+        env:
+          SUPABASE_URL: ${{ secrets.CAMER_SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.CAMER_SUPABASE_PUBLISHABLE_KEY }}
+          ED25519_PUB: ${{ secrets.CAMER_KMR3_PUBLIC_KEY }}
+          GROUP_URL: ${{ secrets.CAMER_GROUP_URL }}
+          ORANGE_CODE: ${{ secrets.CAMER_ORANGE_CODE }}
+          MTN_CODE: ${{ secrets.CAMER_MTN_CODE }}
+        run: |
+          EXTRA_FLAGS="--release --build-number=$BUILD_NUMBER --obfuscate --split-debug-info=build/debug-info"
+          DART_DEFINES="--dart-define=SUPABASE_URL=$SUPABASE_URL --dart-define=SUPABASE_PUBLISHABLE_KEY=$SUPABASE_KEY --dart-define=KMR3_ED25519_PUBKEY=$ED25519_PUB --dart-define=GROUP_URL=$GROUP_URL --dart-define=ORANGE_CODE=$ORANGE_CODE --dart-define=MTN_CODE=$MTN_CODE"
+
+          TYPE="${{ inputs.apk_type }}"
+          [ -z "$TYPE" ] && TYPE=v7a_v8a   # build lance par un tag v*
+          if [ "$TYPE" = "v7a_v8a" ]; then
+            # 2 APK : 32 bits (armeabi-v7a) + 64 bits (arm64-v8a)
+            flutter build apk $EXTRA_FLAGS --split-per-abi --target-platform android-arm,android-arm64 $DART_DEFINES
+          elif [ "$TYPE" = "split" ]; then
+            flutter build apk $EXTRA_FLAGS --split-per-abi $DART_DEFINES
+          elif [ "$TYPE" = "light_v7a" ]; then
+            # Téléphones 32 bits (armeabi-v7a)
+            flutter build apk $EXTRA_FLAGS --split-per-abi --target-platform android-arm $DART_DEFINES
+          elif [ "$TYPE" = "light" ]; then
+            flutter build apk $EXTRA_FLAGS --split-per-abi --target-platform android-arm64 $DART_DEFINES
+          else
+            flutter build apk $EXTRA_FLAGS $DART_DEFINES
+          fi
+
+      - name: Build APK (debug)
+        if: ${{ inputs.build_mode == 'debug' }}
+        env:
+          SUPABASE_URL: ${{ secrets.CAMER_SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.CAMER_SUPABASE_PUBLISHABLE_KEY }}
+          ED25519_PUB: ${{ secrets.CAMER_KMR3_PUBLIC_KEY }}
+        run: |
+          flutter build apk --debug --build-number=$BUILD_NUMBER \
+            --dart-define=SUPABASE_URL=$SUPABASE_URL \
+            --dart-define=SUPABASE_PUBLISHABLE_KEY=$SUPABASE_KEY \
+            --dart-define=KMR3_ED25519_PUBKEY=$ED25519_PUB
+
+      - name: Rename APKs (noms fixes 32 bits / 64 bits)
+        run: |
+          mkdir -p dist
+          OUT=build/app/outputs/flutter-apk
+          for f in "$OUT"/*.apk; do
+            case "$(basename "$f")" in
+              *armeabi-v7a*) cp "$f" dist/CAMER-VPN-32bits.apk ;;
+              *arm64-v8a*)   cp "$f" dist/CAMER-VPN-64bits.apk ;;
+              *x86_64*)      cp "$f" dist/CAMER-VPN-x86_64.apk ;;
+              *)             cp "$f" "dist/CAMER-VPN-$(basename "$f")" ;;
+            esac
+          done
+          ls -lh dist/
+          (cd dist && sha256sum *.apk > SHA256SUMS.txt)
+
+      - name: Upload artifact 32 bits
+        if: ${{ hashFiles('dist/CAMER-VPN-32bits.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAMER-VPN-32bits-armeabi-v7a
+          path: dist/CAMER-VPN-32bits.apk
+          retention-days: 30
+
+      - name: Upload artifact 64 bits
+        if: ${{ hashFiles('dist/CAMER-VPN-64bits.apk') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAMER-VPN-64bits-arm64-v8a
+          path: dist/CAMER-VPN-64bits.apk
+          retention-days: 30
+
+      - name: Upload autres APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CAMER-VPN-tout-build-${{ env.BUILD_NUMBER }}
+          path: dist/*
+          retention-days: 30
+
+      - name: Publish to GitHub Releases (depot prive)
+        if: ${{ inputs.publish_release == true || startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ env.BUILD_NUMBER }}
+          name: "CAMER VPN — Build #${{ env.BUILD_NUMBER }}"
+          body: "CAMER-VPN-32bits.apk = telephones armeabi-v7a. CAMER-VPN-64bits.apk = telephones arm64-v8a. Verifiez SHA256SUMS.txt."
+          files: dist/*
+          make_latest: true
+
+      # Optionnel : copie automatique dans le depot PUBLIC du site de telechargement.
+      # Actif seulement si la variable PUBLIC_DOWNLOAD_REPO (ex: monpseudo/camer-vpn-telechargement)
+      # et le secret PUBLIC_REPO_TOKEN existent.
+      - name: Publish to public download repo
+        if: ${{ (inputs.publish_release == true || startsWith(github.ref, 'refs/tags/v')) && vars.PUBLIC_DOWNLOAD_REPO != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ vars.PUBLIC_DOWNLOAD_REPO }}
+          token: ${{ secrets.PUBLIC_REPO_TOKEN }}
+          tag_name: v1.0.${{ env.BUILD_NUMBER }}
+          name: "CAMER VPN v1.0.${{ env.BUILD_NUMBER }}"
+          body: "Telechargez CAMER-VPN-32bits.apk (32 bits) ou CAMER-VPN-64bits.apk (64 bits)."
+          files: |
+            dist/CAMER-VPN-32bits.apk
+            dist/CAMER-VPN-64bits.apk
+            dist/SHA256SUMS.txt
+          make_latest: true
+
+      - name: Cleanup keystore
+        if: always()
+        run: |
+          rm -f android/app/upload-keystore.jks android/key.properties
